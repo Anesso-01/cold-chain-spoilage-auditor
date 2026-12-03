@@ -1,9 +1,10 @@
+import os
 from pathlib import Path
 import pandas as pd
 import requests
 import streamlit as st
 
-API_URL = "http://127.0.0"
+API_URL = os.getenv("API_URL", "http://127.0.0")
 
 st.set_page_config(
     page_title="Cold-Chain Spoilage Auditor",
