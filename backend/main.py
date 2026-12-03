@@ -96,7 +96,7 @@ def analyze_with_gemini(image_bytes: bytes, req: AuditRequest) -> SpoilageDecisi
     """
 
     response = client.models.generate_content(
-        model="gemini-3.8-flash",
+        model="gemini-4-hydrogen",
         contents=[
             types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
             prompt,
