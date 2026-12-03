@@ -19,14 +19,14 @@ with col_btn:
     if st.button("🔄 Refresh Audits"):
         st.rerun()
 with col_info:
-    st.info("Start the FastAPI backend (`uvicorn backend.main:app --reload`) and Edge Monitor (`python edge_vision/detector.py`) to stream live incidents.")
+    st.info("Run FastAPI (`uvicorn backend.main:app --reload`) and Edge Monitor (`python edge_vision/detector.py`) to stream live incidents.")
 
 try:
     response = requests.get(API_URL, params={"limit": 50}, timeout=5)
     response.raise_for_status()
     audits = response.json()
 except requests.exceptions.RequestException as err:
-    st.warning(f"Backend API offline ({err}). Run `uvicorn backend.main:app --reload` in a terminal.")
+    st.warning(f"Backend API offline ({err}). Start FastAPI first in another terminal.")
     st.stop()
 
 if not audits:
