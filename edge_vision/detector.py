@@ -11,9 +11,8 @@ from ultralytics import YOLO
 # --- CONFIGURATION ---
 MODEL_PATH = Path("edge_vision/best.onnx")
 BACKEND_URL = "http://localhost:8000/api/audit"
-CONFIDENCE_THRESHOLD = 0.55
+CONFIDENCE_THRESHOLD = 0.50
 MAX_BOX_SCREEN_RATIO = 0.42
-SPOILAGE_PIXEL_THRESHOLD = 0.18  # >=18% necrotic, dark-rot, or white/green fungal pixels = ROTTEN
 DEFECT_ALERT_RATIO = 0.05
 COOLDOWN_SECONDS = 12
 TARGET_CLASSES = {"apple", "banana", "orange"}
@@ -29,37 +28,47 @@ def refine_species_by_geometry(label: str, width: int, height: int) -> str:
     return label
 
 
-def assess_crop_spoilage(crop_bgr: np.ndarray) -> tuple[bool, float]:
+def assess_crop_spoilage(crop_bgr: np.ndarray, label: str) -> tuple[bool, float]:
     """
-    Analyzes the inner 75% of a cropped fruit in HSV space to detect:
-      1. Dark brown/black necrotic rot (apples/bananas)
-      2. Dull gray-green fungal mold
-      3. White chalky Penicillium mold (common on citrus/oranges & severe apple rot)
+    Species-aware HSV spoilage analyzer:
+      - Oranges: detects blue-green/gray Penicillium mold & dark brown decay while ignoring screen glare.
+      - Apples & Bananas: detects dark brown/black necrotic lesions & dull gray-green mold.
     """
     if crop_bgr.size == 0 or crop_bgr.shape[0] < 12 or crop_bgr.shape[1] < 12:
         return False, 0.0
 
-    # Sample inner 75% of the box to ignore white phone backgrounds at corners
+    # Sample inner 70% of box to avoid background pixels around fruit edges
     h, w, _ = crop_bgr.shape
-    pad_y, pad_x = int(h * 0.125), int(w * 0.125)
+    pad_y, pad_x = int(h * 0.15), int(w * 0.15)
     inner = crop_bgr[pad_y:h - pad_y, pad_x:w - pad_x]
     if inner.size == 0:
         inner = crop_bgr
 
     hsv = cv2.cvtColor(inner, cv2.COLOR_BGR2HSV)
+    total_pixels = float(inner.shape[0] * inner.shape[1])
 
-    # 1. Dark brown / black rot & necrotic tissue
+    if label == "orange":
+        # 1. Blue-green / teal / olive citrus mold (Hue 32-135, low-to-mid saturation)
+        citrus_mold = cv2.inRange(hsv, (32, 15, 35), (135, 160, 200))
+        # 2. Dark brown / black soft rot
+        citrus_rot = cv2.inRange(hsv, (0, 20, 10), (25, 255, 90))
+        # 3. Dull chalky/desaturated patches (excluding bright white phone glare V > 215)
+        chalky_mold = cv2.inRange(hsv, (0, 0, 120), (180, 48, 215))
+
+        defect_mask = cv2.bitwise_or(citrus_mold, citrus_rot)
+        defect_mask = cv2.bitwise_or(defect_mask, chalky_mold)
+        defect_ratio = float(np.count_nonzero(defect_mask)) / total_pixels
+        return (defect_ratio >= 0.16), round(defect_ratio, 2)
+
+    # Apples & Bananas
     dark_rot_mask = cv2.inRange(hsv, (0, 20, 12), (30, 255, 85))
-    # 2. Dull gray-green fungal mold
     green_mold_mask = cv2.inRange(hsv, (25, 12, 40), (95, 85, 165))
-    # 3. White/chalky citrus mold (low saturation, high brightness)
-    white_mold_mask = cv2.inRange(hsv, (0, 0, 180), (180, 42, 255))
+    chalky_lesion = cv2.inRange(hsv, (0, 0, 130), (180, 40, 215))
 
-    combined_defect = cv2.bitwise_or(dark_rot_mask, green_mold_mask)
-    combined_defect = cv2.bitwise_or(combined_defect, white_mold_mask)
-
-    defect_ratio = float(np.count_nonzero(combined_defect)) / float(inner.shape[0] * inner.shape[1])
-    return (defect_ratio >= SPOILAGE_PIXEL_THRESHOLD), round(defect_ratio, 2)
+    defect_mask = cv2.bitwise_or(dark_rot_mask, green_mold_mask)
+    defect_mask = cv2.bitwise_or(defect_mask, chalky_lesion)
+    defect_ratio = float(np.count_nonzero(defect_mask)) / total_pixels
+    return (defect_ratio >= 0.18), round(defect_ratio, 2)
 
 
 def get_simulated_sensor_data(has_spoilage: bool) -> dict:
@@ -179,7 +188,7 @@ def run_edge_monitor(video_source=0):
 
                 label = refine_species_by_geometry(raw_label, w_box, h_box)
                 crop = frame[max(y1, 0):max(y2, 0), max(x1, 0):max(x2, 0)]
-                is_rotten, rot_score = assess_crop_spoilage(crop)
+                is_rotten, rot_score = assess_crop_spoilage(crop, label)
 
                 new_boxes.append((x1, y1, x2, y2, label, conf, is_rotten, rot_score))
                 prefix = "rotten" if is_rotten else "fresh"
