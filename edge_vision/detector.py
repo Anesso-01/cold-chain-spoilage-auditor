@@ -11,25 +11,54 @@ from ultralytics import YOLO
 # --- CONFIGURATION ---
 MODEL_PATH = Path("edge_vision/best.onnx")
 BACKEND_URL = "http://localhost:8000/api/audit"
-CONFIDENCE_THRESHOLD = 0.55      # Balanced for webcam + phone screen demos
-MAX_BOX_SCREEN_RATIO = 0.38      # Blocks full-frame face false positives
-SPOILAGE_PIXEL_THRESHOLD = 0.20  # >20% dark/brown/moldy pixels = ROTTEN
+CONFIDENCE_THRESHOLD = 0.55
+MAX_BOX_SCREEN_RATIO = 0.42
+SPOILAGE_PIXEL_THRESHOLD = 0.18  # >=18% necrotic, dark-rot, or white/green fungal pixels = ROTTEN
 DEFECT_ALERT_RATIO = 0.05
 COOLDOWN_SECONDS = 12
 TARGET_CLASSES = {"apple", "banana", "orange"}
 
 
+def refine_species_by_geometry(label: str, width: int, height: int) -> str:
+    """Corrects species mix-ups using bounding-box aspect ratio (bananas are elongated, apples are round)."""
+    if height == 0:
+        return label
+    aspect = width / float(height)
+    if label == "banana" and 0.72 <= aspect <= 1.38:
+        return "apple"
+    return label
+
+
 def assess_crop_spoilage(crop_bgr: np.ndarray) -> tuple[bool, float]:
-    """Analyzes cropped fruit in HSV space for dark rot, bruising, or gray/green mold."""
-    if crop_bgr.size == 0:
+    """
+    Analyzes the inner 75% of a cropped fruit in HSV space to detect:
+      1. Dark brown/black necrotic rot (apples/bananas)
+      2. Dull gray-green fungal mold
+      3. White chalky Penicillium mold (common on citrus/oranges & severe apple rot)
+    """
+    if crop_bgr.size == 0 or crop_bgr.shape[0] < 12 or crop_bgr.shape[1] < 12:
         return False, 0.0
 
-    hsv = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2HSV)
-    dark_rot_mask = cv2.inRange(hsv, (0, 20, 15), (30, 255, 85))
-    mold_mask = cv2.inRange(hsv, (25, 10, 40), (95, 75, 160))
+    # Sample inner 75% of the box to ignore white phone backgrounds at corners
+    h, w, _ = crop_bgr.shape
+    pad_y, pad_x = int(h * 0.125), int(w * 0.125)
+    inner = crop_bgr[pad_y:h - pad_y, pad_x:w - pad_x]
+    if inner.size == 0:
+        inner = crop_bgr
 
-    combined_defect = cv2.bitwise_or(dark_rot_mask, mold_mask)
-    defect_ratio = float(np.count_nonzero(combined_defect)) / float(crop_bgr.shape[0] * crop_bgr.shape[1])
+    hsv = cv2.cvtColor(inner, cv2.COLOR_BGR2HSV)
+
+    # 1. Dark brown / black rot & necrotic tissue
+    dark_rot_mask = cv2.inRange(hsv, (0, 20, 12), (30, 255, 85))
+    # 2. Dull gray-green fungal mold
+    green_mold_mask = cv2.inRange(hsv, (25, 12, 40), (95, 85, 165))
+    # 3. White/chalky citrus mold (low saturation, high brightness)
+    white_mold_mask = cv2.inRange(hsv, (0, 0, 180), (180, 42, 255))
+
+    combined_defect = cv2.bitwise_or(dark_rot_mask, green_mold_mask)
+    combined_defect = cv2.bitwise_or(combined_defect, white_mold_mask)
+
+    defect_ratio = float(np.count_nonzero(combined_defect)) / float(inner.shape[0] * inner.shape[1])
     return (defect_ratio >= SPOILAGE_PIXEL_THRESHOLD), round(defect_ratio, 2)
 
 
@@ -57,7 +86,6 @@ def encode_frame_base64(frame) -> str:
 
 
 def send_audit_async(payload: dict):
-    """Sends alert in a background thread so the webcam UI NEVER freezes or lags."""
     try:
         resp = requests.post(BACKEND_URL, json=payload, timeout=15)
         if resp.ok:
@@ -138,17 +166,18 @@ def run_edge_monitor(video_source=0):
 
             for box in results.boxes:
                 cls_id = int(box.cls[0])
-                label = model.names[cls_id]
+                raw_label = model.names[cls_id]
                 conf = float(box.conf[0])
 
-                if label not in TARGET_CLASSES:
+                if raw_label not in TARGET_CLASSES:
                     continue
 
                 x1, y1, x2, y2 = map(int, box.xyxy[0])
-                box_area = (x2 - x1) * (y2 - y1)
-                if (box_area / frame_area) > MAX_BOX_SCREEN_RATIO:
+                w_box, h_box = (x2 - x1), (y2 - y1)
+                if ((w_box * h_box) / frame_area) > MAX_BOX_SCREEN_RATIO:
                     continue
 
+                label = refine_species_by_geometry(raw_label, w_box, h_box)
                 crop = frame[max(y1, 0):max(y2, 0), max(x1, 0):max(x2, 0)]
                 is_rotten, rot_score = assess_crop_spoilage(crop)
 
@@ -182,7 +211,6 @@ def run_edge_monitor(video_source=0):
                     "image_base64": encode_frame_base64(snapshot),
                 }
 
-                # Non-blocking background thread keeps camera at full smooth FPS!
                 threading.Thread(target=send_audit_async, args=(payload,), daemon=True).start()
             elif now - last_alert_time > 4:
                 status_banner = "STATUS: SPOILAGE DETECTED" if rotten_count > 0 else "STATUS: HEALTHY"
