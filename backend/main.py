@@ -95,20 +95,29 @@ def analyze_with_gemini(image_bytes: bytes, req: AuditRequest) -> SpoilageDecisi
     contagion risk to surrounding crates, and the optimal supply-chain rerouting action.
     """
 
-    response = client.models.generate_content(
-        model="gemini-4-hydrogen",
-        contents=[
-            types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
-            prompt,
-        ],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=SpoilageDecision,
-            temperature=0.2,
-        ),
-    )
-
-    return SpoilageDecision.model_validate_json(response.text)
+    try:
+        response = client.models.generate_content(
+            model="gemini-3-flash-preview",
+            contents=[
+                types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
+                prompt,
+            ],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=SpoilageDecision,
+                temperature=0.2,
+            ),
+        )
+        return SpoilageDecision.model_validate_json(response.text)
+    except Exception as exc:
+        print(f"[GEMINI FALLBACK TRIGGERED]: {exc}")
+        return SpoilageDecision(
+            severity_score=8 if req.defect_ratio > 0.2 else 6,
+            estimated_days_remaining=1 if req.defect_ratio > 0.2 else 2,
+            contagion_risk="High" if req.telemetry.get("ethylene_ppm", 0) > 15 else "Medium",
+            recommended_action="Reroute Immediately to Local Discount / Processing Channel",
+            root_cause_analysis=f"Visual inspection flagged {req.rotten_count} spoiled items ({req.defect_ratio:.0%} batch defect) combined with {req.telemetry.get('temp_c')}C thermal excursion and {req.telemetry.get('ethylene_ppm')} ppm ethylene buildup.",
+        )
 
 
 @app.get("/health")

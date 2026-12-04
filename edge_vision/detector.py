@@ -1,5 +1,6 @@
 import base64
 import random
+import threading
 import time
 from pathlib import Path
 import cv2
@@ -10,27 +11,21 @@ from ultralytics import YOLO
 # --- CONFIGURATION ---
 MODEL_PATH = Path("edge_vision/best.onnx")
 BACKEND_URL = "http://localhost:8000/api/audit"
-CONFIDENCE_THRESHOLD = 0.72
-MAX_BOX_SCREEN_RATIO = 0.35
-SPOILAGE_PIXEL_THRESHOLD = 0.22  # >22% dark/brown/moldy pixels inside fruit crop = ROTTEN
-DEFECT_ALERT_RATIO = 0.05        # Trigger Gemini if >5% of fruits in frame are spoiled
+CONFIDENCE_THRESHOLD = 0.55      # Balanced for webcam + phone screen demos
+MAX_BOX_SCREEN_RATIO = 0.38      # Blocks full-frame face false positives
+SPOILAGE_PIXEL_THRESHOLD = 0.20  # >20% dark/brown/moldy pixels = ROTTEN
+DEFECT_ALERT_RATIO = 0.05
 COOLDOWN_SECONDS = 12
 TARGET_CLASSES = {"apple", "banana", "orange"}
 
 
 def assess_crop_spoilage(crop_bgr: np.ndarray) -> tuple[bool, float]:
-    """
-    Analyzes a cropped fruit region in HSV color space to detect dark brown/black bruising,
-    necrotic spots, or dull gray/green mold vs. vibrant healthy fruit skin.
-    Returns (is_rotten, spoilage_score).
-    """
+    """Analyzes cropped fruit in HSV space for dark rot, bruising, or gray/green mold."""
     if crop_bgr.size == 0:
         return False, 0.0
 
     hsv = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2HSV)
-    # Dark brown / black rot & necrotic spots (low brightness Value, low-to-mid Saturation)
     dark_rot_mask = cv2.inRange(hsv, (0, 20, 15), (30, 255, 85))
-    # Dull gray/green fungal mold (very low saturation, medium brightness)
     mold_mask = cv2.inRange(hsv, (25, 10, 40), (95, 75, 160))
 
     combined_defect = cv2.bitwise_or(dark_rot_mask, mold_mask)
@@ -57,15 +52,24 @@ def get_simulated_sensor_data(has_spoilage: bool) -> dict:
 
 
 def encode_frame_base64(frame) -> str:
-    _, buffer = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    _, buffer = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
     return base64.b64encode(buffer).decode("utf-8")
 
 
-def draw_pro_hud(frame, cached_boxes: list, telemetry: dict, status_banner: str):
-    """Renders sleek bounding boxes + semi-transparent telemetry HUD with zero flicker."""
-    h, w, _ = frame.shape
+def send_audit_async(payload: dict):
+    """Sends alert in a background thread so the webcam UI NEVER freezes or lags."""
+    try:
+        resp = requests.post(BACKEND_URL, json=payload, timeout=15)
+        if resp.ok:
+            print("\n[AUDIT SAVED]:", resp.json())
+        else:
+            print(f"\n[BACKEND HTTP {resp.status_code}]:", resp.text[:200])
+    except requests.exceptions.RequestException as err:
+        print(f"\n[BACKEND UNREACHABLE]: {err}")
 
-    # Semi-transparent top header bar
+
+def draw_pro_hud(frame, cached_boxes: list, telemetry: dict, status_banner: str):
+    h, w, _ = frame.shape
     overlay = frame.copy()
     cv2.rectangle(overlay, (0, 0), (w, 54), (18, 22, 28), -1)
     cv2.addWeighted(overlay, 0.82, frame, 0.18, 0, frame)
@@ -75,20 +79,17 @@ def draw_pro_hud(frame, cached_boxes: list, telemetry: dict, status_banner: str)
     total_n = fresh_n + rotten_n
     defect_pct = (rotten_n / total_n * 100) if total_n > 0 else 0.0
 
-    # Top line: Produce Health Counts
     line1 = f"FRESH: {fresh_n}   |   ROTTEN: {rotten_n}   |   BATCH DEFECT: {defect_pct:.0f}%"
     line1_color = (80, 80, 255) if rotten_n > 0 else (100, 235, 130)
     cv2.putText(frame, line1, (14, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.58, line1_color, 2)
 
-    # Second line: Cold-Chain Sensor Telemetry + AI Status
     line2 = (
         f"Zone: {telemetry['zone_id']}  |  Temp: {telemetry['temp_c']}C  |  "
         f"Ethylene: {telemetry['ethylene_ppm']}ppm  |  {status_banner}"
     )
     cv2.putText(frame, line2, (14, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (215, 220, 225), 1)
 
-    # Draw color-coded bounding boxes (Green = FRESH, Red = ROTTEN)
-    for (x1, y1, x2, y2, label, conf, is_rotten, rot_score) in cached_boxes:
+    for (x1, y1, x2, y2, label, conf, is_rotten, _) in cached_boxes:
         color = (45, 45, 245) if is_rotten else (50, 210, 90)
         state = "ROTTEN" if is_rotten else "FRESH"
         tag = f"{state} {label.upper()} ({conf:.0%})"
@@ -109,9 +110,8 @@ def run_edge_monitor(video_source=0):
     if not cap.isOpened():
         raise RuntimeError(f"Could not open video source: {video_source}")
 
-    # Set clean 1280x720 HD window resolution if supported by webcam
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
 
     last_alert_time = 0.0
     frame_idx = 0
@@ -121,7 +121,7 @@ def run_edge_monitor(video_source=0):
 
     window_name = "Cold-Chain Spoilage Auditor | Press Q to Quit"
     cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(window_name, 1024, 600)
+    cv2.resizeWindow(window_name, 960, 640)
 
     while True:
         ret, frame = cap.read()
@@ -131,7 +131,7 @@ def run_edge_monitor(video_source=0):
         frame_idx += 1
         frame_area = frame.shape[0] * frame.shape[1]
 
-        if frame_idx % 3 == 0:
+        if frame_idx % 4 == 0:
             results = model.predict(frame, imgsz=640, conf=CONFIDENCE_THRESHOLD, verbose=False)[0]
             new_boxes = []
             detected_labels = []
@@ -149,7 +149,6 @@ def run_edge_monitor(video_source=0):
                 if (box_area / frame_area) > MAX_BOX_SCREEN_RATIO:
                     continue
 
-                # Stage 2: Analyze inner crop for rot/mold/browning
                 crop = frame[max(y1, 0):max(y2, 0), max(x1, 0):max(x2, 0)]
                 is_rotten, rot_score = assess_crop_spoilage(crop)
 
@@ -163,13 +162,13 @@ def run_edge_monitor(video_source=0):
             total_items = fresh_count + rotten_count
             defect_ratio = (rotten_count / total_items) if total_items > 0 else 0.0
 
-            if frame_idx % 30 == 0 or (rotten_count > 0 and current_telemetry["temp_c"] <= 8.0):
+            if frame_idx % 40 == 0 or (rotten_count > 0 and current_telemetry["temp_c"] <= 8.0):
                 current_telemetry = get_simulated_sensor_data(has_spoilage=(rotten_count > 0))
 
             now = time.time()
             if defect_ratio > DEFECT_ALERT_RATIO and (now - last_alert_time > COOLDOWN_SECONDS):
                 last_alert_time = now
-                status_banner = "STATUS: SPOILAGE ALERT -> SENT TO AI"
+                status_banner = "STATUS: SPOILAGE ALERT -> LOGGED"
 
                 snapshot = frame.copy()
                 draw_pro_hud(snapshot, cached_boxes, current_telemetry, status_banner)
@@ -183,12 +182,9 @@ def run_edge_monitor(video_source=0):
                     "image_base64": encode_frame_base64(snapshot),
                 }
 
-                try:
-                    resp = requests.post(BACKEND_URL, json=payload, timeout=15)
-                    print("\n[SPOILAGE AUDIT LOGGED]:", resp.json())
-                except requests.exceptions.RequestException as err:
-                    print(f"\n[BACKEND OFFLINE]: {err}")
-            elif now - last_alert_time > 5:
+                # Non-blocking background thread keeps camera at full smooth FPS!
+                threading.Thread(target=send_audit_async, args=(payload,), daemon=True).start()
+            elif now - last_alert_time > 4:
                 status_banner = "STATUS: SPOILAGE DETECTED" if rotten_count > 0 else "STATUS: HEALTHY"
 
         draw_pro_hud(frame, cached_boxes, current_telemetry, status_banner)
