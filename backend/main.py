@@ -2,6 +2,7 @@ import base64
 import json
 import os
 import sqlite3
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,11 @@ from fastapi import FastAPI, HTTPException
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
+
+try:
+    from backend.image_prep import prepare_image
+except ImportError:
+    from image_prep import prepare_image
 
 load_dotenv()
 
@@ -71,14 +77,24 @@ init_db()
 
 def analyze_with_gemini(image_bytes: bytes, req: AuditRequest) -> SpoilageDecision:
     api_key = os.getenv("GEMINI_API_KEY")
+    telemetry = req.telemetry or {}
+    high_defect = req.defect_ratio > 0.2
+
+    fallback_decision = SpoilageDecision(
+        severity_score=8 if high_defect else 6,
+        estimated_days_remaining=1 if high_defect else 2,
+        contagion_risk="High" if telemetry.get("ethylene_ppm", 0) > 15 else "Medium",
+        recommended_action="Reroute Immediately to Local Discount / Processing Channel",
+        root_cause_analysis=(
+            f"Visual inspection flagged {req.rotten_count} spoiled items "
+            f"({req.defect_ratio:.0%} batch defect) combined with "
+            f"{telemetry.get('temp_c')}C thermal excursion and "
+            f"{telemetry.get('ethylene_ppm')} ppm ethylene buildup."
+        ),
+    )
+
     if not api_key:
-        return SpoilageDecision(
-            severity_score=8 if req.defect_ratio > 0.2 else 5,
-            estimated_days_remaining=1 if req.defect_ratio > 0.2 else 3,
-            contagion_risk="High" if req.telemetry.get("ethylene_ppm", 0) > 15 else "Medium",
-            recommended_action="Reroute to Local Discount Market (Fallback Rule - Add GEMINI_API_KEY in .env for AI Vision Reasoning)",
-            root_cause_analysis=f"Detected {req.rotten_count} spoiled items ({req.defect_ratio:.0%} defect rate) at {req.telemetry.get('temp_c')}C.",
-        )
+        return fallback_decision
 
     client = genai.Client(api_key=api_key)
 
@@ -89,35 +105,34 @@ def analyze_with_gemini(image_bytes: bytes, req: AuditRequest) -> SpoilageDecisi
 
     - Visual Counts: {req.fresh_count} fresh, {req.rotten_count} rotten ({req.defect_ratio:.1%} defect ratio)
     - Detected Items: {', '.join(req.detected_items)}
-    - Cold-Chain Telemetry: {json.dumps(req.telemetry)}
+    - Cold-Chain Telemetry: {json.dumps(telemetry)}
 
     Evaluate the visual mold/bruising severity AND thermal/ethylene exposure to determine shelf life,
     contagion risk to surrounding crates, and the optimal supply-chain rerouting action.
     """
 
-    try:
-        response = client.models.generate_content(
-            model="gemini-3-flash-preview",
-            contents=[
-                types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
-                prompt,
-            ],
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=SpoilageDecision,
-                temperature=0.2,
-            ),
-        )
-        return SpoilageDecision.model_validate_json(response.text)
-    except Exception as exc:
-        print(f"[GEMINI FALLBACK TRIGGERED]: {exc}")
-        return SpoilageDecision(
-            severity_score=8 if req.defect_ratio > 0.2 else 6,
-            estimated_days_remaining=1 if req.defect_ratio > 0.2 else 2,
-            contagion_risk="High" if req.telemetry.get("ethylene_ppm", 0) > 15 else "Medium",
-            recommended_action="Reroute Immediately to Local Discount / Processing Channel",
-            root_cause_analysis=f"Visual inspection flagged {req.rotten_count} spoiled items ({req.defect_ratio:.0%} batch defect) combined with {req.telemetry.get('temp_c')}C thermal excursion and {req.telemetry.get('ethylene_ppm')} ppm ethylene buildup.",
-        )
+    last_exc: Exception | None = None
+    for _ in range(2):
+        try:
+            response = client.models.generate_content(
+                model="gemini-3-flash-preview",
+                contents=[
+                    types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
+                    prompt,
+                ],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=SpoilageDecision,
+                    temperature=0.2,
+                ),
+            )
+            return SpoilageDecision.model_validate_json(response.text)
+        except Exception as exc:
+            last_exc = exc
+            time.sleep(0.5)
+
+    print(f"[GEMINI FALLBACK TRIGGERED]: {last_exc}")
+    return fallback_decision
 
 
 @app.get("/health")
@@ -128,7 +143,10 @@ def health_check():
 @app.post("/api/audit")
 def create_audit(req: AuditRequest):
     try:
-        image_bytes = base64.b64decode(req.image_base64)
+        raw_bytes = base64.b64decode(req.image_base64)
+        image_bytes = prepare_image(raw_bytes)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=400, detail="Invalid Base64 image payload") from exc
 
