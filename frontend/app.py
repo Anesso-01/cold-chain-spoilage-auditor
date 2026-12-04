@@ -9,7 +9,7 @@ import requests
 import streamlit as st
 
 # Full URL of the audits endpoint. Override with: export API_URL=http://host:port/path
-API_URL = os.getenv("API_URL", "http://127.0.0")
+API_URL = os.getenv("API_URL", "http://localhost:8000/api/audits")
 FETCH_LIMIT = 100
 REFRESH_SECONDS = 5
 
